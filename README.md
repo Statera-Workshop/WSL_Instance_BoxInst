@@ -20,6 +20,7 @@
 - Verdict: **fail** - mask IoU not above the filled box
 - test mask IoU: **0.2082** (reference: 0.6051)
 - Training loss, first 10 % -> last 10 % of steps: 0.24871 -> 0.04779
+- Re-check with 10x training steps: **fail** - test mask IoU = 0.125 (reference 0.6051)
 - Our setup is a small, simplified benchmark with a fixed budget and no tuning (see the docstring of the
   script in `code/`), so the cause may be our simplification rather than the method.
 
