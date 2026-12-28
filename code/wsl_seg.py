@@ -30,6 +30,20 @@ from ssl_dense import regions  # noqa: E402
 from sslkit import ResNet, ViT, miou  # noqa: E402
 
 NOTES = {
+    "cam": "CAM (Zhou et al. 2016) baseline: CAM classifier, pseudo masks directly from the normalised CAM (< 0.3 "
+           "ignored), segmentation network on them",
+    "recam": "ReCAM (Chen et al. 2022): CAM training + reactivation loss - features masked by each present class's "
+             "normalised CAM are pooled and classified with a softmax CE (weight 1); pseudo masks from the reactivated "
+             "CAM (sum of CAM and ReCAM maps)",
+    "advcam": "AdvCAM (Lee et al. 2021): anti-adversarial climbing at pseudo-mask time - 8 steps (step 0.08) "
+              "maximising the present classes' logits with an L1 penalty (weight 7) on CAM changes inside regions "
+              "already above 0.5; CAMs accumulated over the steps",
+    "sec": "SEC (Kolesnikov & Lampert 2016): seeds = CAM > 0.6; the segmentation network is trained with the seeding "
+           "loss + expansion loss (global weighted rank pooling of its prediction, d 0.996, BCE with the image labels). "
+           "Workshop: constrain-to-boundary (dense CRF) omitted",
+    "dsrg": "DSRG (Huang et al. 2018): seeds = CAM > 0.6, grown during segmentation training: a pixel adjacent "
+            "(3x3) to a class region joins it when the network's probability for that present class is > 0.85; "
+            "CE on the grown regions + 0.5 x boundary-free consistency omitted (Workshop)",
     "affinitynet": "AffinityNet (Ahn & Kwak 2018): CAM seeds (> 0.5 confident, < 0.2 / between ignored), affinity "
                    "net (128-d features, a = exp(-L1)), pairs within radius 4 at 1/8 resolution, balanced loss, "
                    "random walk (beta 8, 8 iterations) of the CAM",
@@ -348,7 +362,9 @@ def main():
     else:                                                                                  # CAM-based, 3 stages
         net = CAMNet().to(dev)
         pcm_proj = nn.Conv2d(256, 64, 1).to(dev)
-        params = list(net.parameters()) + (list(pcm_proj.parameters()) if m == "seam" else [])
+        recam_head = nn.Linear(256, NC).to(dev)
+        params = list(net.parameters()) + (list(pcm_proj.parameters()) if m == "seam" else []) + \
+            (list(recam_head.parameters()) if m == "recam" else [])
         opt = torch.optim.AdamW(params, 1e-3, weight_decay=1e-4)
 
         def pcm(cam, f):
@@ -364,6 +380,18 @@ def main():
             logit, cam, f = net(x)
             loss = F.binary_cross_entropy_with_logits(logit, lb)
             extra = {}
+            if m == "recam":
+                nc_ = norm_cam(cam, lb)
+                lr_ = 0
+                for c in range(NC):
+                    has = lb[:, c] > 0
+                    if has.any():
+                        pooled = (f[has] * nc_[has, c:c + 1]).flatten(2).sum(2) / nc_[has, c:c + 1].flatten(2).sum(2).clamp_min(1e-5)
+                        lr_ = lr_ + F.cross_entropy(recam_head(pooled), torch.full((int(has.sum()),), c, device=dev),
+                                                    reduction="sum")
+                lr_ = lr_ / lb.sum().clamp_min(1)
+                loss = loss + lr_
+                extra = dict(recam=float(lr_))
             if m == "seam":
                 xs = F.interpolate(x, scale_factor=0.5, mode="bilinear", align_corners=False)
                 logit2, cam2, f2 = net(xs)
@@ -422,26 +450,77 @@ def main():
                 if k % 25 == 0:
                     run.log(cam_steps + k, loss_aff=la.item())
             aff_net.eval()
-        pseudo = []
+        pseudo, seedmask_l = [], []
         with torch.no_grad():
             for j in range(0, len(xtr_u8), 16):
                 x = to_x(xtr_u8[j:j + 16])
                 lb = labels[j:j + 16]
                 _, cam, f = net(x)
                 nc = norm_cam(cam, lb)
+                if m == "recam":
+                    rc = torch.einsum("nkhw,ck->nchw", f, recam_head.weight)
+                    nc = norm_cam(F.relu(cam) / cam.flatten(2).amax(2).clamp_min(1e-5)[..., None, None] +
+                                  F.relu(rc) / rc.flatten(2).amax(2).clamp_min(1e-5)[..., None, None], lb)
+                if m == "advcam":
+                    with torch.enable_grad():
+                        xa = x.clone().requires_grad_(True)
+                        acc_ = nc.clone()
+                        base_ = nc > 0.5
+                        for _ in range(8):
+                            lg, cm, _ = net(xa)
+                            ncm = norm_cam(cm, lb)
+                            obj = (lg * lb).sum() - 7.0 * ((ncm - nc).abs() * base_).sum()
+                            g_ = torch.autograd.grad(obj, xa)[0]
+                            xa = (xa + 0.08 * g_ / g_.abs().amax((1, 2, 3), keepdim=True).clamp_min(1e-8)).detach()
+                            xa.requires_grad_(True)
+                            acc_ = acc_ + ncm.detach()
+                    nc = norm_cam(acc_, lb)
                 if m == "seam":
                     nc = norm_cam(pcm(nc, f), lb)
                 elif aff_net is not None:
                     a_ = pair_aff(x)
                     nc = norm_cam(random_walk(nc, lambda n: a_[n], I, J, h, w), lb)
-                pseudo.append(pseudo_from_cam(F.interpolate(nc, size=(96, 320), mode="bilinear",
-                                                            align_corners=False)).to(torch.uint8))
+                up = F.interpolate(nc, size=(96, 320), mode="bilinear", align_corners=False)
+                pseudo.append(pseudo_from_cam(up).to(torch.uint8))
+                if m in ("sec", "dsrg"):
+                    seedmask_l.append(up.max(1).values > 0.6)
         pseudo = torch.cat(pseudo)
+        if m in ("sec", "dsrg"):                                       # seeds: pixels whose CAM exceeded 0.6
+            seedmask = torch.cat(seedmask_l)
         ps, ys_ = pseudo[:500].long(), ytr[:500].long()                                    # quality on 500 frames
         pm = ps != 255
         pq = miou(ps[pm & (ys_ != 255)], ys_[pm & (ys_ != 255)])
         notes += f"; pseudo masks: {float(pm.float().mean()):.3f} of pixels labelled, mIoU on them {pq:.3f}"
-        segnet = train_seg(pseudo, a.steps // 2)
+        if m in ("sec", "dsrg"):
+            segnet = SegNet().to(dev)
+            so = torch.optim.AdamW(segnet.parameters(), 1e-3, weight_decay=1e-4)
+            for k in range(a.steps // 2):
+                i = torch.from_numpy(rng.choice(len(xtr_u8), a.bs)).to(dev)
+                x, pl, lb = to_x(xtr_u8[i]), pseudo[i].long(), labels[i]
+                sd = torch.where(seedmask[i], pl, torch.full_like(pl, 255))
+                out = segnet(x)
+                pr = F.softmax(out, 1)
+                if m == "sec":
+                    srt = pr.flatten(2).sort(2, descending=True).values
+                    wgt = 0.996 ** torch.arange(srt.shape[2], device=dev, dtype=torch.float)
+                    gwrp = (srt * wgt).sum(2) / wgt.sum()
+                    loss = F.cross_entropy(out, sd, ignore_index=255) + \
+                        F.binary_cross_entropy(gwrp.clamp(1e-5, 1 - 1e-5), lb)
+                else:
+                    with torch.no_grad():
+                        grown = sd.clone()
+                        pm_ = pr * lb[:, :, None, None]
+                        conf_, cls_ = pm_.max(1)
+                        reg = F.one_hot(sd.clamp(max=NC - 1), NC).permute(0, 3, 1, 2).float() * (sd != 255)[:, None]
+                        adj = F.max_pool2d(reg, 3, 1, 1)
+                        add = (sd == 255) & (conf_ > 0.85) & (adj.gather(1, cls_[:, None])[:, 0] > 0)
+                        grown[add] = cls_[add]
+                    loss = F.cross_entropy(out, grown, ignore_index=255)
+                so.zero_grad()
+                loss.backward()
+                so.step()
+        else:
+            segnet = train_seg(pseudo, a.steps // 2)
         val = seg_eval([segnet], xva, yva)
     conv = loss_decreased(run)
     ok = conv and val > ref
