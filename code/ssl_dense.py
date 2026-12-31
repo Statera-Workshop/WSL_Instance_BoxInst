@@ -46,6 +46,54 @@ NOTES = {
 H, W, VW = 96, 320, 160
 
 
+NOTES.update({   # Phase 3 SSL B (12-31), dense variants on the same protocol
+    "vader": "VADeR (Pinheiro et al. 2020): pixel-level InfoNCE - each cell of one view vs all cells of the other "
+             "view's momentum map (tau 0.2), positive = the cell nearest in source coordinates (< 0.7 cell)",
+    "self_emd": "Self-EMD (Liu et al. 2020): BYOL on the spatial feature sets (no pooling) with an earth mover's "
+                "distance between the two views' cells (Sinkhorn, eps 0.05, 30 iterations, uniform marginals)",
+    "leopart": "Leopart (Ziegler & Asano 2022) reduced: dense clustering - 64 prototypes, the momentum map of one view "
+               "is assigned by Sinkhorn-Knopp (eps 0.05) and the matched cells of the other view predict it "
+               "(swapped CE, tau 0.1). Workshop: ResNet-18 map instead of a ViT, no foreground focusing",
+    "odin": "Odin (Henaff et al. 2022): object discovery - k-means (8) of the momentum network's full-frame feature "
+            "map gives the masks, then the DetCon objective on the mask-pooled features of both views",
+    "scrl": "SCRL (Roh et al. 2021): 4 random boxes inside the overlap of the two views, RoIAlign on each view's "
+            "map, BYOL between matching boxes",
+})
+B_DENSE = ("vader", "self_emd", "leopart", "odin", "scrl")
+
+
+def sinkhorn(cost, eps=0.05, iters=30):
+    """batched entropic OT with uniform marginals: cost [N, P, Q] -> plan [N, P, Q] (sums to 1 per item)."""
+    K = torch.exp(-cost / eps)
+    n, p_, q_ = cost.shape
+    u = torch.ones(n, p_, device=cost.device) / p_
+    v = torch.ones(n, q_, device=cost.device) / q_
+    a_, b_ = u.clone(), v.clone()
+    for _ in range(iters):
+        u = a_ / (K @ v[..., None])[..., 0].clamp_min(1e-12)
+        v = b_ / (K.transpose(1, 2) @ u[..., None])[..., 0].clamp_min(1e-12)
+    return u[..., None] * K * v[:, None]
+
+
+def cells(h, mod):
+    """apply a vector head to every cell: [N, C, h, w] -> [N, P, C']"""
+    n, c, hh, ww = h.shape
+    return mod(h.flatten(2).transpose(1, 2).reshape(-1, c)).view(n, hh * ww, -1)
+
+
+@torch.no_grad()
+def feat_regions(fm, k=8, iters=8):
+    """per-frame k-means of normalised feature cells -> one-hot [N, k, h, w]"""
+    n, c, hh, ww = fm.shape
+    f = F.normalize(fm.flatten(2).transpose(1, 2), dim=2)
+    cc = f[:, torch.linspace(0, f.shape[1] - 1, k, device=fm.device).long()]
+    for _ in range(iters):
+        a_ = (f @ cc.transpose(1, 2)).argmax(2)
+        oh = F.one_hot(a_, k).float()
+        cc = F.normalize(oh.transpose(1, 2) @ f, dim=2)
+    return F.one_hot((f @ cc.transpose(1, 2)).argmax(2), k).float().transpose(1, 2).reshape(n, k, hh, ww)
+
+
 def to_x(u8):
     return u8.permute(0, 3, 1, 2).float().div(127.5).sub(1)
 
@@ -162,7 +210,8 @@ def main():
     s = seed()
     rng = np.random.default_rng(s)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    run = make_run(f"ssl_{a.model}", "SSL_A", "S-train", a.max_min)
+    run = make_run(f"sslb_{a.model}" if a.model in B_DENSE else f"ssl_{a.model}",
+                   "SSL_B" if a.model in B_DENSE else "SSL_A", "S-train", a.max_min)
     m = a.model
     try:
         z = np.load(DATA / "kstep.npz")
@@ -190,6 +239,8 @@ def main():
         else:
             heads["p"] = proj(256)
             heads["q"] = proj(256)
+        if m == "leopart":
+            heads["proto"] = nn.Linear(256, 64, bias=False)
         heads = heads.to(dev)
         thead = copy.deepcopy(heads["p"])
         params = list(net.parameters()) + list(heads.parameters())
@@ -249,8 +300,44 @@ def main():
                     pm = pos if i == 0 else pos.transpose(1, 2)
                     loss = loss - (cos * pm).sum() / pm.sum().clamp_min(1)
                 loss = loss / 2
-            elif m == "detcon":
-                r = regions(x)
+            elif m in ("vader", "self_emd", "leopart"):
+                cc = [cell_coords(t, fh, fw) for t in th]
+                d01 = torch.cdist(cc[0], cc[1])                                              # N P P
+                thr = 0.7 * 2 * th[0][:, 1, 1, None] / fh
+                loss = 0
+                for i, j in ((0, 1), (1, 0)):
+                    dij = d01 if i == 0 else d01.transpose(1, 2)
+                    mv, mi = dij.min(2)                                                       # nearest cell in j
+                    valid = mv < thr
+                    q = F.normalize(cells(f[i], lambda z_: heads["q"](heads["p"](z_))), dim=2)
+                    with torch.no_grad():
+                        kk = F.normalize(cells(tf[j], thead), dim=2)
+                    if m == "vader":
+                        logits = torch.einsum("npc,nqc->npq", q, kk) / 0.2
+                        ce = F.cross_entropy(logits.flatten(0, 1), mi.flatten(), reduction="none").view_as(mv)
+                        loss = loss + (ce * valid).sum() / valid.sum().clamp_min(1)
+                    elif m == "self_emd":
+                        cost = 1 - torch.einsum("npc,nqc->npq", q, kk)
+                        with torch.no_grad():
+                            plan = sinkhorn(cost.detach())
+                        loss = loss + 2 * (plan * cost).sum((1, 2)).mean()
+                    else:
+                        W = F.normalize(heads["proto"].weight, dim=1)
+                        sc = q @ W.T / 0.1                                                    # N P 64
+                        with torch.no_grad():
+                            qt = sinkhorn((1 - kk @ W.T).reshape(1, -1, W.shape[0]))[0].view(kk.shape[0], -1, W.shape[0])
+                            qt = qt / qt.sum(2, keepdim=True).clamp_min(1e-12)
+                            tgt = torch.gather(qt, 1, mi[..., None].expand(-1, -1, qt.shape[2]))
+                        ce = -(tgt * F.log_softmax(sc, 2)).sum(2)
+                        loss = loss + (ce * valid).sum() / valid.sum().clamp_min(1)
+                loss = loss / 2
+            elif m in ("detcon", "odin"):
+                if m == "odin":
+                    with torch.no_grad():
+                        rf = feat_regions(tnet(x))                                            # N 8 12 40
+                    r = F.interpolate(rf, size=(24, 80), mode="nearest")
+                else:
+                    r = regions(x)
                 w = [warp(r, t, (fh, fw), mode="bilinear") for t in th]                    # N K fh fw
                 area = [wi.sum((2, 3)) for wi in w]
                 ok = (area[0] > 2) & (area[1] > 2)                                          # >= 2 cells in both
@@ -273,6 +360,14 @@ def main():
                     bx = torch.stack([torch.where(col, xs, inf).amin(-1), torch.where(row, ys, inf).amin(-1),
                                       torch.where(col, xs, -inf).amax(-1), torch.where(row, ys, -inf).amax(-1)], -1)
                     bx = torch.where(has[..., None], bx, torch.zeros_like(bx))
+                elif m == "scrl":                                                           # 4 random boxes
+                    lo = torch.maximum(*(t[:, :, 2] - t[:, :, :2].abs().sum(2) for t in th))
+                    hi = torch.minimum(*(t[:, :, 2] + t[:, :, :2].abs().sum(2) for t in th))
+                    span = (hi - lo).clamp_min(1e-3)
+                    size = span[:, None] * torch.empty(a.bs, 4, 2, device=dev).uniform_(0.3, 0.7)
+                    start = lo[:, None] + torch.rand(a.bs, 4, 2, device=dev) * (span[:, None] - size).clamp_min(0)
+                    bx = torch.cat([start, start + size], 2)                                    # N 4 4
+                    has = torch.ones(a.bs, 4, dtype=torch.bool, device=dev)
                 else:                                                                       # resim window
                     lo = torch.maximum(*(t[:, :, 2] - t[:, :, :2].abs().sum(2) for t in th))
                     hi = torch.minimum(*(t[:, :, 2] + t[:, :, :2].abs().sum(2) for t in th))
@@ -295,7 +390,7 @@ def main():
                         q = heads["q"](heads["p"](ro[i]))
                         with torch.no_grad():
                             kk = thead(rt[j])
-                        if m == "soco":
+                        if m in ("soco", "scrl"):
                             loss = loss + byol_loss(q, kk) / 2
                         else:
                             logits = F.normalize(q, dim=1) @ F.normalize(kk, dim=1).T / 0.2
